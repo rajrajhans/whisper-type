@@ -60,6 +60,7 @@ SILENCE_DURATION_WHISPER = 2.5  # Longer patience when whispering
 MIN_RECORD_SECS = 0.5       # Grace period before silence detection kicks in
 MAX_RECORD_SECS = 120
 DEBOUNCE_SECS = 0.5          # Prevent rapid hotkey toggling
+CHUNK_DURATION = 30          # Seconds per streaming chunk (0 = no streaming)
 NORMALIZE_TARGET_RMS = 0.1   # Target RMS when normalizing quiet audio
 NORMALIZE_MAX_GAIN = 10.0    # Cap amplification to avoid blowing up noise
 
@@ -133,6 +134,7 @@ class WhisperType:
         self.lock = threading.Lock()
         self._on_state_change = on_state_change
         self._listener = None
+        self._frames_lock = threading.Lock()
 
     def _notify(self, state, info=""):
         """Notify listener (e.g. menu bar) of state changes."""
@@ -180,13 +182,16 @@ class WhisperType:
 
         silence_t0 = None
         rec_t0 = time.time()
+        last_chunk_t = time.time()
         vad = AdaptiveVAD()
+        chunks_pasted = 0
 
         def audio_callback(indata, frames, time_info, status):
             nonlocal silence_t0
             if not self.recording:
                 return
-            self.audio_frames.append(indata.copy())
+            with self._frames_lock:
+                self.audio_frames.append(indata.copy())
 
             # Skip silence detection during the initial grace period
             if time.time() - rec_t0 < MIN_RECORD_SECS:
@@ -219,6 +224,30 @@ class WhisperType:
                     if time.time() - rec_t0 > MAX_RECORD_SECS:
                         print("  Max duration reached.")
                         self.recording = False
+                        break
+
+                    # Stream a chunk every CHUNK_DURATION seconds
+                    if (
+                        CHUNK_DURATION > 0
+                        and time.time() - last_chunk_t >= CHUNK_DURATION
+                    ):
+                        with self._frames_lock:
+                            chunk = self.audio_frames[:]
+                            self.audio_frames.clear()
+
+                        if chunk:
+                            last_chunk_t = time.time()
+                            dur = len(np.concatenate(chunk)) / SAMPLE_RATE
+                            chunks_pasted += 1
+                            print(
+                                f"  Streaming chunk {chunks_pasted}"
+                                f" ({dur:.0f}s)..."
+                            )
+                            text = self._transcribe_frames(chunk)
+                            if text:
+                                print(f'  >> "{text}"')
+                                self._paste(text, quiet=True)
+
         except Exception as e:
             print(f"  Recording error: {e}")
             self.recording = False
@@ -227,15 +256,50 @@ class WhisperType:
 
         self._play("stop")
 
-        if not self.audio_frames:
+        # Grab remaining frames
+        with self._frames_lock:
+            remaining = self.audio_frames[:]
+            self.audio_frames.clear()
+
+        if not remaining and chunks_pasted == 0:
             print("  (no audio captured)")
             self._notify("idle")
             return
 
         mode = "whisper" if vad.is_whisper else "normal"
         print(f"  (detected: {mode} mode, threshold: {vad.threshold:.4f})")
-        self._notify("transcribing")
-        self._transcribe_and_paste()
+
+        # Transcribe remaining audio as the final chunk
+        if remaining:
+            self._notify("transcribing")
+            self.processing = True
+            try:
+                dur = len(np.concatenate(remaining)) / SAMPLE_RATE
+                label = "final chunk" if chunks_pasted > 0 else "audio"
+                print(f"  Transcribing {label} ({dur:.1f}s)...")
+                text = self._transcribe_frames(remaining)
+                if text:
+                    print(f'  >> "{text}"')
+                    self._paste(text)
+                    self._notify("pasted", text[:60])
+                elif chunks_pasted > 0:
+                    self._play("done")
+                    self._notify("idle")
+                else:
+                    print("  (no speech detected)")
+                    self._notify("idle")
+            except Exception as e:
+                print(f"  Error: {e}")
+                self._play("error")
+                self._notify("error", str(e)[:60])
+            finally:
+                self.processing = False
+                print("\n  Ready — press Ctrl+Shift+Space to record\n")
+        else:
+            # Everything was already streamed as chunks
+            self._play("done")
+            self._notify("idle")
+            print("\n  Ready — press Ctrl+Shift+Space to record\n")
 
     # ── Transcription ───────────────────────────────────────────
 
@@ -255,54 +319,32 @@ class WhisperType:
             audio = np.clip(audio, -1.0, 1.0)
         return audio
 
-    def _transcribe_and_paste(self):
-        self.processing = True
+    def _transcribe_frames(self, frames):
+        """Normalize frames, write WAV, call Whisper, return text or None."""
+        audio = np.concatenate(frames)
+        audio = self._normalize_audio(audio)
+
+        tmp = tempfile.NamedTemporaryFile(suffix=".wav", delete=False)
+        with wave.open(tmp, "wb") as wf:
+            wf.setnchannels(CHANNELS)
+            wf.setsampwidth(2)  # 16-bit
+            wf.setframerate(SAMPLE_RATE)
+            wf.writeframes((audio * 32767).astype(np.int16).tobytes())
+        tmp.close()
+
         try:
-            audio = np.concatenate(self.audio_frames)
-            dur = len(audio) / SAMPLE_RATE
-            print(f"  Recorded {dur:.1f}s. Transcribing...")
-
-            # Normalize quiet audio before transcription
-            audio = self._normalize_audio(audio)
-
-            # Write WAV
-            tmp = tempfile.NamedTemporaryFile(suffix=".wav", delete=False)
-            with wave.open(tmp, "wb") as wf:
-                wf.setnchannels(CHANNELS)
-                wf.setsampwidth(2)  # 16-bit
-                wf.setframerate(SAMPLE_RATE)
-                wf.writeframes((audio * 32767).astype(np.int16).tobytes())
-            tmp.close()
-
-            # Call Whisper
             with open(tmp.name, "rb") as f:
                 text = self.client.audio.transcriptions.create(
                     model="whisper-1", file=f, response_format="text"
                 )
-            os.unlink(tmp.name)
-
-            text = (text or "").strip()
-            if not text:
-                print("  (no speech detected)")
-                self._notify("idle")
-                return
-
-            print(f'  >> "{text}"')
-            self._paste(text)
-            self._notify("pasted", text[:60])
-
-        except Exception as e:
-            print(f"  Error: {e}")
-            self._play("error")
-            self._notify("error", str(e)[:60])
+            return (text or "").strip() or None
         finally:
-            self.processing = False
-            print("\n  Ready — press Ctrl+Shift+Space to record\n")
+            os.unlink(tmp.name)
 
     # ── Paste at cursor ─────────────────────────────────────────
 
     @staticmethod
-    def _paste(text: str):
+    def _paste(text: str, quiet: bool = False):
         try:
             # Stash current clipboard
             old_clip = subprocess.run(
@@ -326,8 +368,9 @@ class WhisperType:
             time.sleep(0.3)
             subprocess.run(["pbcopy"], input=old_clip, text=True)
 
-            WhisperType._play("done")
-            print("  Pasted at cursor.")
+            if not quiet:
+                WhisperType._play("done")
+                print("  Pasted at cursor.")
         except Exception as e:
             print(f"  Paste error: {e}")
             print(f"  (text was: {text})")
