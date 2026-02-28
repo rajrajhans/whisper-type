@@ -1,0 +1,20 @@
+[tool.poetry]
+name = "whisper-type"
+version = "0.1.0"
+description = "Voice-to-text for macOS — press a hotkey, speak, text appears at your cursor"
+authors = []
+readme = "README.md"
+
+[tool.poetry.dependencies]
+python = ">=3.11"
+openai = "*"
+pynput = "*"
+sounddevice = "*"
+numpy = "*"
+
+[tool.poetry.scripts]
+whisper-type = "whisper_type:main"
+
+[build-system]
+requires = ["poetry-core"]
+build-backend = "poetry.core.masonry.api"

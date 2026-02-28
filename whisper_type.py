@@ -152,7 +152,7 @@ class WhisperType:
     @staticmethod
     def _play(name: str):
         sounds = {
-            "start": "/System/Library/Sounds/Pop.aiff",
+            "start": "/System/Library/Sounds/Tink.aiff",
             "stop":  "/System/Library/Sounds/Blow.aiff",
             "done":  "/System/Library/Sounds/Glass.aiff",
             "error": "/System/Library/Sounds/Basso.aiff",
