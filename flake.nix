@@ -9,11 +9,22 @@
   outputs = { self, nixpkgs, flake-utils }:
     flake-utils.lib.eachDefaultSystem (system:
       let
-        pkgs = nixpkgs.legacyPackages.${system};
+        pkgs = import nixpkgs { inherit system; };
         python = pkgs.python3;
+        pythonPkgs = python.pkgs;
+
+        pynput = pythonPkgs.pynput.overridePythonAttrs (old: {
+          meta = old.meta // { broken = false; };
+          dontCheckRuntimeDeps = true;
+          dependencies = (old.dependencies or []) ++ [
+            pythonPkgs.pyobjc-framework-Quartz
+            pythonPkgs.pyobjc-framework-Cocoa
+          ];
+        });
+
         pythonEnv = python.withPackages (ps: [
           ps.openai
-          ps.pynput
+          pynput
           ps.sounddevice
           ps.numpy
         ]);
@@ -27,6 +38,7 @@
           packages = [
             pythonEnv
             pkgs.portaudio
+            pkgs.poetry
           ];
 
           shellHook = ''
